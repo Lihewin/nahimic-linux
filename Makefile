@@ -12,7 +12,7 @@ endif
 
 DSP_SRC = src/dsp.c src/ini.c src/device.c
 PLUGIN_SRC = src/nahimic_ladspa.c
-HEADERS = src/dsp.h src/dsp_avx.h src/dsp_avx512.h src/ctl.h src/ini.h src/device.h src/profiles.h src/ladspa.h
+HEADERS = src/speaker.h src/dsp.h src/dsp_avx.h src/dsp_avx512.h src/ctl.h src/ini.h src/device.h src/profiles.h src/ladspa.h
 
 all: nahimic_ladspa.so nahimic_capture.so nahimic-tui offline-test ctl-dump dsp-test
 
@@ -80,7 +80,14 @@ check-dsp-vectors:
 	cmp "$$tmp/scalar_round.pcm" "$$tmp/default_round.pcm"; \
 	echo "PASS: non-default rounding matches the scalar backend bit for bit"
 
-check: all check-dsp-vectors
+check-speaker:
+	@set -eu; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf -- "$$tmp"' EXIT; \
+	$(CC) $(DSP_CFLAGS) $(LDFLAGS) -UNDEBUG tests/speaker_test.c src/dsp.c -o "$$tmp/test" $(LDLIBS); \
+	"$$tmp/test" "$$tmp/synthetic.nhm"
+
+check: all check-dsp-vectors check-speaker
 	./tests/run.sh
 
 install: all
@@ -89,4 +96,4 @@ install: all
 clean:
 	rm -f nahimic_ladspa.so nahimic_capture.so nahimic-tui offline-test ctl-dump dsp-test
 
-.PHONY: all clean profiles hrir check check-dsp-vectors install
+.PHONY: all check-speaker clean profiles hrir check check-dsp-vectors install

@@ -28,6 +28,7 @@
 #include "ini.h"
 #include "ladspa.h"
 #include "profiles.h"
+#include "speaker.h"
 
 #define HOP 256
 #define LOOKAHEAD 64
@@ -94,6 +95,9 @@ typedef struct {
     nh_bq_t bass[2], treble[2], voice[2];
     nh_bq_t eq[NH_MAX_BANDS][2];
     nh_conv_t conv[2];
+    nh_speaker_t *speaker;
+    int speaker_active, speaker_follow_widen;
+    float room[NAHIMIC_NUM_MODES];
     nh_hrir_t hrir;
     nh_spatial_t spatial;
     int spatial_ready;
@@ -488,7 +492,11 @@ static void process_hop(nh_inst_t *s)
     const int lim_on = p.sw[NH_SW_LIMITER] && s->prof->dev->limiter_state;
     const int comp_on = p.sw[NH_SW_COMP] && nahimic_modes[mode].comp_state > 0.5f;
     const int peq_on = p.sw[NH_SW_PEQ];
-    const int widen_on = p.sw[NH_SW_WIDEN];
+    const int spatial_on = p.spatial_on && s->spatial_ready;
+    const nahimic_mode_t *scene = &nahimic_modes[mode];
+    const int matrix = s->speaker && !spatial_on && !p.sw[NH_SW_MUTE] && !p.sw[NH_SW_BYPASS] &&
+        (s->speaker_follow_widen ? p.widen_on : (scene->spksurround && scene->upmix));
+    const int widen_on = p.widen_on && !matrix;
     if (getenv("NAHIMIC_DEBUG_COMP")) {
         static int once;
         if (!once) {
@@ -547,8 +555,19 @@ static void process_hop(nh_inst_t *s)
             xr = m - sw;
         }
 
+        s->pre[0][j] = xl;
+        s->pre[1][j] = xr;
+    }
+
+    if (matrix) {
+        if (!s->speaker_active) nh_speaker_reset(s->speaker);
+        nh_speaker_run(s->speaker, s->pre[0], s->pre[1], s->room[mode]);
+    }
+    s->speaker_active = matrix;
+
+    for (int j = 0; j < n; j++) {
         for (int ch = 0; ch < 2; ch++) {
-            float x = ch ? xr : xl;
+            float x = s->pre[ch][j];
             x = nh_bq_run(&s->bass[ch], x);
             x = nh_bq_run(&s->treble[ch], x);
             x = nh_bq_run(&s->voice[ch], x);
@@ -571,7 +590,6 @@ static void process_hop(nh_inst_t *s)
 
     /* 2. device optimisation FIR, 2048 taps, partitioned convolution. Skipped
      * when virtualising: it corrects a speaker, not a headphone. */
-    const int spatial_on = p.spatial_on && s->spatial_ready;
     if (s->prof->dev->use_fir && !spatial_on) {
         nh_conv_run(&s->conv[0], s->pre[0], s->pre[0]);
         nh_conv_run(&s->conv[1], s->pre[1], s->pre[1]);
@@ -790,6 +808,20 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
     s->in_ramp.current = s->in_ramp.target = 1.f;
     s->out_ramp.current = s->out_ramp.target = 1.f;
 
+    const char *path = getenv("NAHIMIC_SPEAKER_MATRIX");
+    if (path && *path && !strcmp(s->hwid, s->prof->hwid)) {
+        s->speaker = nh_speaker_load(path, s->hwid, fs);
+        if (s->speaker) {
+            s->speaker_follow_widen = nh_ini_get_int(&s->ini, "speaker_follow_widen", 0);
+            for (int i = 0; i < NAHIMIC_NUM_MODES; i++) {
+                const nahimic_mode_t *m = &nahimic_modes[i];
+                /* The room IR already includes the calibration gain. */
+                float delta = m->reverb_gain - s->speaker->reference_db;
+                if (m->reverb && isfinite(delta))
+                    s->room[i] = powf(10.f, fminf(delta, 12.f) / 20.f);
+            }
+        }
+    }
     ctl_open(s);
     return s;
 
@@ -814,6 +846,7 @@ static void nh_connect_port(LADSPA_Handle h, unsigned long port, float *data)
 static void nh_activate(LADSPA_Handle h)
 {
     nh_inst_t *s = h;
+    s->speaker_active = 0;
     s->fill = 0;
     s->la_pos = 0;
     s->lim_gain = 1.f;
@@ -894,6 +927,7 @@ static void nh_cleanup(LADSPA_Handle h)
     if (!s) return;
     if (s->ctl) s->ctl->alive = 0;
     ctl_close(s);
+    nh_speaker_free(s->speaker);
     for (int ch = 0; ch < 2; ch++) nh_conv_free(&s->conv[ch]);
     if (s->prot_ready) nh_prot_free(&s->prot);
     if (s->spatial_ready) nh_spatial_free(&s->spatial);
